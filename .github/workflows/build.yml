@@ -1,0 +1,21 @@
+name: build-probe
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NDK r25c
+        run: |
+          curl -fL -o "$RUNNER_TEMP/ndk.zip" https://dl.google.com/android/repository/android-ndk-r25c-linux.zip
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+      - name: Build
+        run: |
+          NDK="$RUNNER_TEMP/android-ndk-r25c/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$NDK/aarch64-linux-android30-clang" -static -O2 -pthread -Wall -o probe probe.c
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe
+          path: probe
