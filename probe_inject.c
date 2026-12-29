@@ -43,7 +43,6 @@ static unsigned long find_svc(pid_t pid) {
         unsigned long a, b; char perms[8]; char name[256] = "";
         if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %255s", &a, &b, perms, name) < 3) continue;
         if (perms[2] != 'x') continue;
-        if (!strstr(name, "libc.so") && !strstr(name, "libc.")) continue;
         // read via process_vm_readv
         unsigned char buf[4096];
         for (unsigned long addr = a; addr + 4 <= b; addr += sizeof(buf)) {
