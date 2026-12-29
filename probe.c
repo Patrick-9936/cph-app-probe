@@ -16,6 +16,9 @@
 #include <sys/ioctl.h>
 #include <sys/klog.h>
 #include <sys/prctl.h>
+#include <sys/wait.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <linux/filter.h>
 #include <linux/perf_event.h>
 #include <netinet/in.h>
@@ -27,83 +30,86 @@ static void p(const char *fmt, ...) {
     vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
     write(1, b, strlen(b)); write(1, "\n", 1);
 }
-
-static int t_syscall(const char *name, long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
-    errno = 0; long r = syscall(nr, a0, a1, a2, a3, a4, a5);
-    p("SYSCALL %s nr=%ld -> %ld errno=%d (%s)", name, nr, r, r < 0 ? errno : 0, r < 0 ? strerror(errno) : "ok");
-    return (int)r;
+static void probe(const char *name, long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    int pfd[2]; if (pipe(pfd)) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        errno = 0;
+        long r = syscall(nr, a0, a1, a2, a3, a4, a5);
+        int e = errno;
+        char buf[256];
+        int n = snprintf(buf, sizeof(buf), "%ld %d", r, e);
+        write(pfd[1], buf, n); _exit(0);
+    }
+    close(pfd[1]);
+    char buf[256] = {0}; ssize_t n = read(pfd[0], buf, sizeof(buf)-1); close(pfd[0]);
+    int st = 0; waitpid(pid, &st, 0);
+    if (WIFSIGNALED(st)) {
+        p("SYSCALL %-24s nr=%3ld -> KILLED sig=%d%s", name, nr, WTERMSIG(st), WTERMSIG(st)==SIGSYS?" (SECCOMP)":"");
+    } else {
+        long r = -999; int e = -1; sscanf(buf, "%ld %d", &r, &e);
+        p("SYSCALL %-24s nr=%3ld -> ret=%ld errno=%d (%s)", name, nr, r, e, r < 0 ? strerror(e) : "ok");
+    }
 }
 int main(void) {
-    p("=== probe uid=%d euid=%d pid=%d ===", getuid(), geteuid(), getpid());
-    struct rlimit rl; getrlimit(RLIMIT_NOFILE, &rl);
-    p("rlimit NOFILE cur=%llu max=%llu", (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
-    struct rlimit want = {32768, 32768};
-    errno = 0; int sr = setrlimit(RLIMIT_NOFILE, &want);
-    p("setrlimit(32768) -> %d errno=%d (%s)", sr, errno, strerror(errno));
-    getrlimit(RLIMIT_NOFILE, &rl);
-    p("rlimit NOFILE now cur=%llu max=%llu", (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
-
-    pid_t me = getpid();
-    t_syscall("setresuid(self)", __NR_setresuid, getuid(), getuid(), getuid(), 0,0,0);
-    t_syscall("setreuid(2000,2000)", __NR_setreuid, 2000, 2000, 0,0,0,0);
-    t_syscall("setuid(0)", __NR_setuid, 0,0,0,0,0,0);
-    t_syscall("setresuid(0,0,0)", __NR_setresuid, 0,0,0,0,0,0);
-
+    p("=== probe2 uid=%d euid=%d pid=%d ===", getuid(), geteuid(), getpid());
+    int sv[2]; socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, sv);
+    int pp[2]; pipe(pp);
+    int s6 = socket(AF_INET6, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0);
     struct perf_event_attr pe; memset(&pe, 0, sizeof(pe));
     pe.type = PERF_TYPE_SOFTWARE; pe.size = sizeof(pe); pe.config = PERF_COUNT_SW_CPU_CLOCK;
     pe.sample_period = 1; pe.sample_type = PERF_SAMPLE_IP; pe.exclude_user = 1; pe.disabled = 1;
-    t_syscall("perf_event_open(cpuclock)", __NR_perf_event_open, (long)&pe, 0, -1, -1, 0, 0);
-
-    int s6 = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    p("socket(AF_INET6)=%d errno=%d", s6, errno);
     struct sock_filter ins[] = { {BPF_RET|BPF_K,0,0,0xffffffffU} };
     struct sock_fprog fp = {1, ins};
-    errno = 0; int as = setsockopt(s6, SOL_SOCKET, SO_ATTACH_FILTER, &fp, sizeof(fp));
-    p("setsockopt SO_ATTACH_FILTER=%d errno=%d (%s)", as, errno, strerror(errno));
-    struct sockaddr_in6 a = { .sin6_family=AF_INET6, .sin6_addr=IN6ADDR_LOOPBACK_INIT, .sin6_port=htons(0) };
-    errno = 0; int br = bind(s6, (struct sockaddr*)&a, sizeof(a));
-    p("bind=%d errno=%d", br, errno);
-    errno = 0; int lr = listen(s6, 16); p("listen=%d errno=%d", lr, errno);
-    int sv[2]; errno = 0; int spr = socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, sv);
-    p("socketpair=%d errno=%d", spr, errno);
-    int q = 0; errno = 0; int ir = ioctl(s6, FIONREAD, &q); p("ioctl FIONREAD=%d errno=%d", ir, errno);
 
-    errno = 0; int pp[2]; int pr = pipe(pp); p("pipe=%d errno=%d", pr, errno);
-    if (pr == 0) { errno = 0; int sz = fcntl(pp[1], F_SETPIPE_SZ, 131072); p("F_SETPIPE_SZ(131072)=%d errno=%d (%s)", sz, errno, strerror(errno)); }
-
-    int kfd = open("/proc/kmsg", O_RDONLY|O_NONBLOCK);
-    p("open /proc/kmsg=%d errno=%d", kfd, errno);
-    errno = 0; long kr = syscall(SYS_syslog, 3, NULL, 0); p("syslog(3)=%ld errno=%d (%s)", kr, errno, strerror(errno));
-
-    const char *paths[] = {
-        "/sys/kernel/tracing/events/kmem/kmem_cache_alloc/id",
-        "/sys/kernel/tracing/events/kmem/kmem_cache_alloc/format",
-        "/sys/fs/selinux/enforce",
-        "/proc/sys/kernel/perf_event_paranoid",
-        "/proc/sys/kernel/kptr_restrict",
-        "/proc/kallsyms",
-        "/proc/self/stack",
-        "/proc/self/wchan",
-        "/data/local/tmp/probe_test",
-        NULL
-    };
-    for (int i = 0; paths[i]; i++) {
-        errno = 0; int fd = open(paths[i], O_RDONLY);
-        char buf[128] = {0};
-        if (fd >= 0) { ssize_t n = read(fd, buf, sizeof(buf)-1); if (n < 0) n = 0; buf[n] = 0; for (int k=0;k<n;k++) if (buf[k]=='\n') buf[k]=' '; p("OPEN %s ok first=\"%.80s\"", paths[i], buf); close(fd); }
-        else p("OPEN %s FAIL errno=%d (%s)", paths[i], errno, strerror(errno));
-    }
-    errno = 0; int wf = open("/data/local/tmp/probe_test", O_WRONLY|O_CREAT|O_TRUNC, 0666);
-    p("WRITE /data/local/tmp/probe_test -> %d errno=%d (%s)", wf, errno, strerror(errno));
-    if (wf >= 0) { write(wf, "x", 1); close(wf); }
-
-    errno = 0; int ffd = open("/data/local/tmp/root_run.sh", O_RDONLY); p("OPEN /data/local/tmp/root_run.sh=%d errno=%d", ffd, errno); if (ffd>=0) close(ffd);
-
-    int ksu = open("/dev/ksu", O_RDWR); p("open /dev/ksu=%d errno=%d", ksu, errno);
-    errno = 0; long fm = syscall(SYS_finit_module, -1, "", 0); p("finit_module(-1)=%ld errno=%d (%s)", fm, errno, strerror(errno));
-
-    int myfd = open("/proc/self/status", O_RDONLY); char sb[4096] = {0}; if (myfd>=0) { read(myfd, sb, sizeof(sb)-1); close(myfd); }
-    char *sec = strstr(sb, "Seccomp:"); if (sec) { char *nl = strchr(sec, '\n'); if (nl) *nl=0; p("%s", sec); }
-    p("=== probe done ===");
+    probe("setresuid(self)", __NR_setresuid, getuid(), getuid(), getuid(), 0,0,0);
+    probe("setresgid(self)", __NR_setresgid, getgid(), getgid(), getgid(), 0,0,0);
+    probe("setreuid(2000)", __NR_setreuid, 2000, 2000, 0,0,0,0);
+    probe("setuid(0)", __NR_setuid, 0,0,0,0,0,0);
+    probe("setgid(0)", __NR_setgid, 0,0,0,0,0,0);
+    probe("setgroups", __NR_setgroups, 0, 0, 0,0,0,0);
+    probe("perf_event_open", __NR_perf_event_open, (long)&pe, 0, -1, -1, 0, 0);
+    probe("socket(AF_INET6)", __NR_socket, AF_INET6, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, 0, 0,0,0);
+    probe("setsockopt(FILTER)", __NR_setsockopt, s6, SOL_SOCKET, SO_ATTACH_FILTER, (long)&fp, sizeof(fp), 0);
+    probe("socketpair(AF_UNIX)", __NR_socketpair, AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, (long)sv, 0, 0);
+    probe("ioctl(FIONREAD)", __NR_ioctl, s6, FIONREAD, 0, 0,0,0);
+    probe("pipe2", __NR_pipe2, (long)pp, O_CLOEXEC, 0,0,0,0);
+    probe("fcntl(F_SETPIPE_SZ)", __NR_fcntl, pp[1], F_SETPIPE_SZ, 131072, 0,0,0);
+    probe("sched_setaffinity", __NR_sched_setaffinity, 0, 8, (long)&(cpu_set_t){0}, 0,0,0);
+    probe("klogctl(3)", __NR_syslog, 3, 0, 0, 0,0,0);
+    probe("prctl(PR_SET_NAME)", __NR_prctl, PR_SET_NAME, (long)"x", 0,0,0,0);
+    probe("finit_module", SYS_finit_module, -1, (long)"", 0, 0,0,0);
+    probe("init_module", SYS_init_module, 0, 0, (long)"", 0,0,0);
+    probe("delete_module", SYS_delete_module, (long)"x", 0, 0,0,0,0);
+    probe("mount", __NR_mount, 0, 0, 0, 0,0,0);
+    probe("unshare", __NR_unshare, 0, 0,0,0,0,0);
+    probe("setns", __NR_setns, -1, 0, 0,0,0,0);
+    probe("ptrace", __NR_ptrace, 0, 0, 0, 0,0,0);
+    probe("process_vm_readv", __NR_process_vm_readv, getpid(), 0, 0, 0, 0, 0);
+    probe("userfaultfd", __NR_userfaultfd, 0, 0,0,0,0,0);
+    probe("memfd_create", __NR_memfd_create, (long)"x", 0, 0,0,0,0);
+    probe("bpf", __NR_bpf, 0, 0, 0, 0,0,0);
+    probe("keyctl", __NR_keyctl, 0, 0, 0, 0,0,0);
+    probe("seccomp", __NR_seccomp, 0, 0, 0, 0,0,0);
+    probe("openat(/proc/self/status)", __NR_openat, AT_FDCWD, (long)"/proc/self/status", O_RDONLY, 0,0,0);
+    probe("openat(/proc/kallsyms)", __NR_openat, AT_FDCWD, (long)"/proc/kallsyms", O_RDONLY, 0,0,0);
+    probe("openat(tracefs id)", __NR_openat, AT_FDCWD, (long)"/sys/kernel/tracing/events/kmem/kmem_cache_alloc/id", O_RDONLY, 0,0,0);
+    probe("openat(/data/local/tmp/x)", __NR_openat, AT_FDCWD, (long)"/data/local/tmp/probe_x", O_WRONLY|O_CREAT, 0666,0,0);
+    probe("access(root_run)", __NR_faccessat, AT_FDCWD, (long)"/data/local/tmp/root_run.sh", R_OK, 0,0,0);
+    probe("getuid", __NR_getuid, 0,0,0,0,0,0);
+    probe("gettid", __NR_gettid, 0,0,0,0,0,0);
+    probe("sendmsg", __NR_sendmsg, sv[0], 0, 0, 0,0,0);
+    probe("setsockopt(SO_SNDBUF)", __NR_setsockopt, sv[0], SOL_SOCKET, SO_SNDBUF, (long)&(int){4194304}, 4, 0);
+    probe("sched_yield", __NR_sched_yield, 0,0,0,0,0,0);
+    probe("msync", __NR_msync, 0, 0, 0,0,0,0);
+    probe("madvise", __NR_madvise, 0, 0, 0,0,0,0);
+    probe("clone", __NR_clone, 0, 0, 0,0,0,0);
+    probe("rt_sigreturn", -1, 0,0,0,0,0,0);
+    struct rlimit rl; getrlimit(RLIMIT_NOFILE, &rl);
+    p("rlimit NOFILE cur=%llu max=%llu", (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
+    char b[256] = {0}; int f = open("/proc/self/status", O_RDONLY); if (f>=0) { read(f,b,sizeof(b)-1); close(f); }
+    char *sc = strstr(b, "Seccomp:"); if (sc) { char *nl = strchr(sc,'\n'); if (nl) *nl=0; p("%s", sc); }
+    p("=== probe2 done ===");
     return 0;
 }
