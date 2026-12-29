@@ -15,7 +15,10 @@ jobs:
         run: |
           NDK="$RUNNER_TEMP/android-ndk-r25c/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$NDK/aarch64-linux-android30-clang" -static -O2 -pthread -Wall -o probe probe.c
+          "$NDK/aarch64-linux-android30-clang" -static -O2 -pthread -Wall -o probe_inject probe_inject.c
       - uses: actions/upload-artifact@v4
         with:
           name: probe
-          path: probe
+          path: |
+            probe
+            probe_inject
